@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>声字 3D 文字 PV</title>
+<meta name="claude:search" content="载入本地音频和歌词，生成随节拍运动的 3D 文字 PV。支持 LRC、自动对齐和手动打点，类似歌词视频或文字 MV。">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@900&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#14123a;--fg:#f4f6ff;--hi:#ffe14a;--line:#ffffff33;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+html,body{height:100%;margin:0}
+body{background:#000;color:var(--fg);font:15px/1.5 "Noto Sans SC",sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;display:block}
+#panel,#bar{position:fixed;z-index:2;background:#0d0b2bee;border:1px solid var(--line)}
+#panel{left:12px;right:12px;top:50%;transform:translateY(-50%);max-width:420px;margin:auto;padding:20px;max-height:80%;overflow:auto}
+h1{margin:0 0 12px;font-size:30px}
+textarea{width:100%;height:150px;box-sizing:border-box;background:transparent;color:var(--fg);border:1px solid var(--line);padding:8px;font:inherit}
+input[type=file]{width:100%;margin:0 0 12px;color:var(--fg)}
+button{font:inherit;background:transparent;color:var(--fg);border:1px solid var(--line);padding:8px 14px;cursor:pointer}
+button.main{background:var(--hi);color:#14123a;border-color:var(--hi)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+#bar{left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom,0px));display:flex;gap:8px;padding:8px;align-items:center;flex-wrap:wrap}
+#seek{flex:1;min-width:0;accent-color:var(--hi)}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="panel">
+<h1>声字</h1>
+<input type="file" id="file" accept="audio/*" aria-label="选择音频">
+<textarea id="txt" aria-label="歌词" placeholder="粘贴歌词，一行一句。&#10;带时间的 LRC 也可以：&#10;[00:12.50]第一句歌词"></textarea>
+<div class="row"><button class="main" id="auto">生成 PV</button><button id="tap">手动打点</button></div>
+<div id="msg" role="status">音频只在你的设备上处理。</div>
+</div>
+<div id="bar" hidden>
+<button id="play">暂停</button><input type="range" id="seek" min="0" max="1000" value="0" aria-label="进度">
+<button id="mark" class="main" hidden>下一句</button><button id="rec">导出视频</button><button id="save" class="main" hidden>保存视频</button><button id="full">全屏</button><button id="back">返回</button>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const R=new THREE.WebGLRenderer({antialias:true});
+R.setPixelRatio(1);document.body.prepend(R.domElement);
+const S=new THREE.Scene(),C=new THREE.PerspectiveCamera(50,1,.1,200);
+// 固定 1920×1080 渲染，窗口里按 16:9 缩放居中
+function size(){R.setSize(1920,1080,false);C.aspect=16/9;C.updateProjectionMatrix();
+ const w=Math.min(innerWidth,innerHeight*16/9),h=w*9/16;
+ Object.assign(R.domElement.style,{width:w+'px',height:h+'px',left:(innerWidth-w)/2+'px',top:(innerHeight-h)/2+'px'})}
+addEventListener('resize',size);size();
+const themes=[['#14123a','#f4f6ff','#ffe14a'],['#e8385a','#ffffff','#14123a'],['#0b7a75','#f2fff9','#ffb3c7'],['#f2f3f7','#14123a','#2b4bff']];
+const shapes=new THREE.Group();S.add(shapes);
+let tint='#ffe14a';
+// 背景：用歌词铺成多行大字
+function backdrop(){
+ shapes.children.forEach(m=>{m.material.map.dispose();m.material.dispose();m.geometry.dispose()});shapes.clear();
+ for(let i=0;i<10;i++){
+  const c=document.createElement('canvas');c.width=2048;c.height=128;const x=c.getContext('2d');
+  x.font='900 96px "Noto Sans SC",sans-serif';x.textBaseline='middle';x.fillStyle='#fff';
+  let str='';for(let j=0;j<lines.length&&x.measureText(str).width<2048;j++)str+=lines[(i+j)%lines.length].s+'　';
+  while(x.measureText(str).width<2048)str+=str||'　';
+  x.fillText(str,0,68);
+  const m=new THREE.Mesh(new THREE.PlaneGeometry(48,3),new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(c),color:tint,transparent:true,opacity:i%2?.1:.2,depthWrite:false}));
+  m.position.set(0,(i-4.5)*3.2,-9-(i%3)*3);shapes.add(m);
+ }
+}
+const group=new THREE.Group();S.add(group);
+const audio=new Audio();let buf=null,lines=[],cur=-2,an,freq,tapping=false,tapN=0;
+
+function show(i){
+ group.children.forEach(m=>{m.material.map.dispose();m.material.dispose();m.userData.side.dispose();m.geometry.dispose()});group.clear();
+ const th=themes[Math.max(0,Math.floor(i/4))%themes.length];
+ S.background=new THREE.Color(th[0]);tint=th[2];shapes.children.forEach(m=>m.material.color.set(tint));
+ if(i<0||!lines[i])return;
+ const chars=Array.from(lines[i].s),n=chars.length,style=i%4;
+ const per=style==2?1:Math.max(4,Math.ceil(Math.sqrt(n*(C.aspect>1?4:1.5))));
+ const rows=Math.ceil(n/per);
+ chars.forEach((ch,k)=>{
+  const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d');
+  x.font='900 200px "Noto Sans SC",sans-serif';x.textAlign='center';x.textBaseline='middle';
+  x.fillStyle='#fff';x.fillText(ch,128,138,250);
+  const t=new THREE.CanvasTexture(c);
+  const m=new THREE.Mesh(new THREE.PlaneGeometry(1.25,1.25),new THREE.MeshBasicMaterial({map:t,color:k%5==2?th[2]:th[1],alphaTest:.5,side:THREE.DoubleSide}));
+  // 多层叠加形成立体厚度
+  const side=new THREE.MeshBasicMaterial({map:t,color:new THREE.Color(k%5==2?th[2]:th[1]).lerp(new THREE.Color(th[0]),.55),alphaTest:.5,side:THREE.DoubleSide});
+  for(let j=1;j<=24;j++){const l=new THREE.Mesh(m.geometry,side);l.position.z=-j*.015;m.add(l)}
+  let px,py,pz=0,rz=0;
+  if(style==2){const col=Math.floor(k/9),cols=Math.ceil(n/9);px=(cols/2-col-.5)*1.3;py=(Math.min(n,9)/2-k%9-.5)*1.1}
+  else{const r=Math.floor(k/per),len=Math.min(per,n-r*per);px=(k%per-(len-1)/2)*1.1;py=((rows-1)/2-r)*1.3}
+  if(style==1){pz=Math.sin(k*.8)*1.2;rz=(k%2?1:-1)*.15}
+  if(style==3){py+=(k-n/2)*.12;pz=-k*.15}
+  m.userData={px,py,pz,rz,k,side};group.add(m);
+ });
+ const box=new THREE.Box3();group.children.forEach(m=>{const u=m.userData;box.expandByPoint(new THREE.Vector3(u.px,u.py,0))});
+ const s=box.getSize(new THREE.Vector3()),t=Math.tan(C.fov*Math.PI/360);
+ group.userData={d:Math.max((s.x+2.5)/2/t/C.aspect,(s.y+4)/2/t,7),style};
+}
+
+function parse(){
+ const raw=$('txt').value.split('\n').map(s=>s.trim()).filter(Boolean),lrc=[];
+ raw.forEach(l=>{const tags=[...l.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)],s=l.replace(/\[[^\]]*\]/g,'').trim();tags.forEach(m=>lrc.push({t:+m[1]*60+ +m[2],s}))});
+ return lrc.length?{lrc:true,l:lrc.sort((a,b)=>a.t-b.t)}:{l:raw.map(s=>({s,t:Infinity}))};
+}
+// 按音量推测有声段落，再按字数分配每句时间
+function align(l){
+ const d=buf.getChannelData(0),step=Math.floor(buf.sampleRate/20),e=[];
+ for(let i=0;i<d.length;i+=step){let s=0,n=0;for(let j=i;j<Math.min(i+step,d.length);j+=8){s+=d[j]*d[j];n++}e.push(Math.sqrt(s/n))}
+ const th=[...e].sort((a,b)=>a-b)[Math.floor(e.length*.6)]*.7;
+ const on=[];e.forEach((v,i)=>{if(v>th)on.push(i/20)});
+ if(!on.length)on.push(0);
+ const total=l.reduce((a,x)=>a+x.s.length+2,0);let acc=0;
+ l.forEach(x=>{x.t=on[Math.floor(acc/total*on.length)];acc+=x.s.length+2});
+}
+async function start(tap){
+ const p=parse();
+ if(!buf)return $('msg').textContent='请先选择一个音频文件。';
+ if(!p.l.length)return $('msg').textContent='请先粘贴歌词。网页无法从歌声里识别文字。';
+ lines=p.l;tapping=tap;tapN=0;
+ if(tap)lines.forEach(x=>x.t=Infinity);else if(!p.lrc)align(lines);
+ if(!an){const ac=new AudioContext();an=ac.createAnalyser();an.fftSize=256;freq=new Uint8Array(128);ac.createMediaElementSource(audio).connect(an);an.connect(ac.destination);an.ac=ac;an.out=ac.createMediaStreamDestination();an.connect(an.out)}
+ an.ac.resume();
+ try{await document.fonts.load('900 200px "Noto Sans SC"',lines.map(x=>x.s).join(''))}catch(e){}
+ backdrop();
+ $('panel').hidden=true;$('bar').hidden=false;$('mark').hidden=!tap;$('play').textContent='暂停';
+ cur=-2;audio.currentTime=0;audio.play().catch(()=>$('play').textContent='播放');
+}
+$('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;buf=null;$('msg').textContent='正在读取音频…';
+ try{const ac=new AudioContext();buf=await ac.decodeAudioData(await f.arrayBuffer());ac.close();
+  audio.src=URL.createObjectURL(f);$('msg').textContent='音频已载入。'}
+ catch(err){$('msg').textContent='无法读取这个文件，请换用 MP3、WAV 或 M4A。'}
+};
+function mark(){if(tapping&&tapN<lines.length)lines[tapN++].t=audio.currentTime}
+$('auto').onclick=()=>start(false);$('tap').onclick=()=>start(true);$('mark').onclick=mark;
+$('play').onclick=()=>{audio.paused?audio.play():audio.pause()};
+audio.onplay=()=>$('play').textContent='暂停';audio.onpause=()=>$('play').textContent='播放';
+$('seek').oninput=e=>audio.currentTime=e.target.value/1000*audio.duration||0;
+$('back').onclick=()=>{audio.pause();$('panel').hidden=false;$('bar').hidden=true};
+$('full').onclick=()=>{const d=document.documentElement;if(document.fullscreenElement)document.exitFullscreen();else if(d.requestFullscreen)d.requestFullscreen().catch(()=>{})};
+addEventListener('keydown',e=>{if(e.code=='Space'&&tapping&&!$('bar').hidden){e.preventDefault();mark()}});
+// 点画面可隐藏控制条，方便录屏
+R.domElement.onclick=()=>{if($('panel').hidden)$('bar').hidden=!$('bar').hidden};
+// 导出：从头实时录制画面和声音
+let rec=null,video=null;
+const lock=v=>['seek','play','back','mark'].forEach(id=>$(id).disabled=v);
+$('rec').onclick=async()=>{
+ if(rec)return rec.stop();
+ if(!window.MediaRecorder||!R.domElement.captureStream)return alertBar('此浏览器不支持录制');
+ const type=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/webm;codecs=vp9,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+ const parts=[];tapping=false;$('mark').hidden=true;$('save').hidden=true;
+ audio.pause();audio.currentTime=0;cur=-2;await an.ac.resume();
+ const stream=new MediaStream([...R.domElement.captureStream(30).getVideoTracks(),...an.out.stream.getAudioTracks()]);
+ rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:1e7});
+ rec.ondataavailable=e=>parts.push(e.data);
+ rec.onstop=()=>{video=new Blob(parts,{type:type.split(';')[0]});rec=null;audio.pause();lock(false);$('rec').textContent='重新导出';$('save').hidden=false};
+ lock(true);$('rec').textContent='停止录制';rec.start(1000);audio.play().catch(()=>rec&&rec.stop());
+};
+function alertBar(t){$('rec').textContent=t}
+audio.onended=()=>rec&&rec.stop();
+$('save').onclick=async()=>{
+ const filename='pv.'+(video.type.includes('mp4')?'mp4':'webm');
+ try{
+  if(window.claude){const d=await claude.use('downloads');if(!d)throw 0;await d.save({filename,data:video})}
+  else{const a=document.createElement('a');a.href=URL.createObjectURL(video);a.download=filename;a.click()}
+ }catch(e){$('save').textContent='未保存，再试一次'}
+};
+show(-1);
+let beat=0;
+(function loop(){
+ requestAnimationFrame(loop);
+ const t=audio.currentTime;let i=-1;while(i+1<lines.length&&lines[i+1].t<=t)i++;
+ if(i!=cur){cur=i;show(i)}
+ let bass=0;if(an&&!audio.paused){an.getByteFrequencyData(freq);for(let k=0;k<8;k++)bass+=freq[k]/2040}
+ beat+=(Math.pow(bass,3)-beat)*.3;
+ $('seek').value=t/audio.duration*1000||0;
+ const age=i<0?0:t-lines[i].t,u=group.userData;
+ group.children.forEach(m=>{const a=m.userData,q=Math.min(1,Math.max(0,(age-a.k*.04)/.35)),o=1-Math.pow(1-q,3),r=1-o;
+  m.position.set(a.px+(u.style==1?r*8:0),a.py+(u.style==2?r*5:0),a.pz+(u.style%3==0?r*12:0));
+  m.rotation.set(u.style==3?r*3:0,u.style==0?r*3:0,a.rz+r*(u.style==1?2:0));
+  m.visible=q>0;m.scale.setScalar(1+beat*.25)});
+ const side=u.style==1?-1:1,d=(u.d||10)*(1-beat*.05);
+ C.position.set(Math.sin(age*.4)*2*side,Math.sin(age*.3),d+Math.max(0,1-age*.2));C.lookAt(0,0,0);
+ group.rotation.y=Math.sin(t*.7)*.35;group.rotation.x=Math.sin(t*.5)*.12;
+ shapes.children.forEach((m,k)=>{m.position.x=Math.sin(t*.12+k)*8*(k%2?1:-1);m.scale.setScalar(1+beat*.08)});
+ R.render(S,C);
+})();
+</script></body></html>
